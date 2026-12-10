@@ -4,7 +4,8 @@
         --out-dir ../results/gj/diagnostics
 
 Inputs, per channel: <data-dir>/<ch>_all.parquet and the batch_processing.py outputs
-<runs-dir>/<ch>_nogj.parquet, <ch>_gauss.parquet, <ch>_rice.parquet (window on, other options default).
+<runs-dir>/<ch>_nogj.parquet, <ch>_gauss<suffix>.parquet, <ch>_rice<suffix>.parquet (window on).
+Pass the settings the runs were made with: --no-mass, --sv-cov and --run-suffix (e.g. _file).
 
 Outputs in --out-dir:
   resolution_3prong.png   pT resolution of 3-prong legs with a refitted SV, baseline vs GJ
@@ -36,7 +37,11 @@ for p in (os.path.join(HERE, "..", "source"), HERE):
 import FastMTT  # noqa: E402
 import Likelihood  # noqa: E402
 from FastMTT_IO import process_FastMTT  # noqa: E402
-from batch_processing import _parquet_df_to_fastmtt_inputs  # noqa: E402
+from batch_processing import _parquet_df_to_fastmtt_inputs, vertex_covariance_source  # noqa: E402
+from FastMTT_IO import SIGMA_ANGLE_WITH_SV_COV  # noqa: E402
+
+# Settings of the runs being analysed; filled in by main()
+CONFIG = dict(sv_cov="auto", mass=None, sigma_angle=None, suffix="")
 
 CHANNELS = ("tt", "mt", "et")
 MODELS = ("gauss", "rice")
@@ -57,6 +62,8 @@ def leg_quantities(parsed):
     """theta_meas, sigma, theta_max and the active mask (N, 2), as FastMTT.run computes them."""
     f = FastMTT.FastMTT()
     lik = f.myLikelihood
+    if CONFIG["sigma_angle"] is not None:
+        lik.gj_sigma_angle = CONFIG["sigma_angle"]
     taus = parsed["measuredTauLeptons"]
     l1, l2 = taus[:, 0].copy(), taus[:, 1].copy()
     p1, p2 = f.get_p4(l1), f.get_p4(l2)
@@ -121,7 +128,9 @@ def null_run(parsed, model, ratio, workers, batch_size):
     _m, _pt, pt1, pt2, _used = process_FastMTT(
         parsed["measuredTauLeptons"], parsed["measuredMETx"], parsed["measuredMETy"], parsed["covMET"],
         batch_size=batch_size, num_workers=workers, window=True, vertex=vertex, gj=True,
-        gj_options={"gj_model": model}, return_gj_used=True)
+        gj_options=dict({"gj_model": model},
+                        **({} if CONFIG["sigma_angle"] is None else {"gj_sigma_angle": CONFIG["sigma_angle"]})),
+        return_gj_used=True, mass=CONFIG["mass"])
     return np.stack([pt1, pt2], axis=1).astype(np.float64)
 
 
@@ -148,7 +157,7 @@ def leg_pt(path):
 
 def load_channel(ch, data_dir, runs_dir, out_dir, workers, batch_size, skip_null):
     df = pd.read_parquet(Path(data_dir) / f"{ch}_all.parquet")
-    parsed = _parquet_df_to_fastmtt_inputs(df, channel=ch)
+    parsed = _parquet_df_to_fastmtt_inputs(df, channel=ch, sv_cov=CONFIG["sv_cov"])
     q = leg_quantities(parsed)
 
     gen = np.stack([df["genPart_pt_1"], df["genPart_pt_2"]], axis=1).astype(np.float64)
@@ -157,7 +166,7 @@ def load_channel(ch, data_dir, runs_dir, out_dir, workers, batch_size, skip_null
 
     pt = {"baseline": leg_pt(Path(runs_dir) / f"{ch}_nogj.parquet")}
     for model in MODELS:
-        pt[model] = leg_pt(Path(runs_dir) / f"{ch}_{model}.parquet")
+        pt[model] = leg_pt(Path(runs_dir) / f"{ch}_{model}{CONFIG['suffix']}.parquet")
     if not skip_null:
         ratio = shuffled_ratios(q)
         for model in MODELS:
@@ -397,12 +406,23 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--batch-size", type=int, default=100)
     ap.add_argument("--skip-null", action="store_true", help="skip the shuffled-angle null runs")
+    ap.add_argument("--no-mass", action="store_true", help="the runs had the mass likelihood off")
+    ap.add_argument("--sv-cov", default="auto", choices=["auto", "file", "placeholder"],
+                    help="vertex covariance the runs used (as in batch_processing.py)")
+    ap.add_argument("--run-suffix", default="", help="GJ runs are <ch>_<model><suffix>.parquet")
     args = ap.parse_args()
 
     import matplotlib
     matplotlib.use("Agg")
     mp.set_start_method("fork", force=True)   # workers must inherit the theta override
     install_theta_override()
+
+    import pyarrow.parquet as pq
+    first = Path(args.data_dir) / f"{args.channels[0]}_all.parquet"
+    source = vertex_covariance_source(pq.ParquetFile(first).schema_arrow.names, args.sv_cov)
+    CONFIG.update(sv_cov=args.sv_cov, mass=False if args.no_mass else None, suffix=args.run_suffix,
+                  sigma_angle=SIGMA_ANGLE_WITH_SV_COV if source == "file" else None)
+    print(f"vertex covariance: {source}; settings {CONFIG}")
 
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)

@@ -13,8 +13,10 @@ except Exception:  # pragma: no cover
 # Globalna instancja dla każdego procesu
 global_fMTT = None  
 
-# Likelihood attributes that may be set through gj_options
-GJ_OPTION_NAMES = ("gj_sigma_angle", "gj_max_pull", "gj_model")
+# Attributes that may be set through gj_options, and the object that holds them
+LIKELIHOOD_OPTION_NAMES = ("gj_sigma_angle", "gj_max_pull", "gj_model", "enforce_kinematic_limit")
+FASTMTT_OPTION_NAMES = ("estimator",)
+GJ_OPTION_NAMES = LIKELIHOOD_OPTION_NAMES + FASTMTT_OPTION_NAMES
 
 ###############################################################################
 # Placeholder PV / SV resolution [cm], used when the input has no vertex covariance.
@@ -40,16 +42,78 @@ def placeholder_vertex_covariances(n, scale=1.0):
             np.broadcast_to(covSV, (n, 2, 3, 3)).copy())
 
 
-def init_worker(window=False, gj=False, gj_options=None):
+###############################################################################
+# Per-event SV covariance stored in the input (columns sv_cov<i><j>_<leg>, i >= j, cm^2).
+#
+# The ntuples store sv_x/y/z and sv_cov* with a 10-bit mantissa: sv_z has a step of 19.5 um
+# for |z| in 2-4 cm and 39 um above 4 cm (perpendicular to the flight direction this adds a median
+# ~2 um to the ~13 um of the stored covariance), and 5-8% of the stored matrices are not positive definite.
+# The rounding variance step^2/12 of each SV coordinate is therefore added, and eigenvalues
+# below COV_EIGEN_FLOOR are raised to it.
+#
+# No PV covariance is stored. Calibrated on the December 2026 ggH->tautau ntuples (3-prong legs
+# with a refitted SV, tt+mt+et), with the per-event SV covariance, the SV rounding and the
+# rounding of the stored generator direction, the SV offset from the generated tau line needs an
+# extra ~9 um per axis (chi2 median 1.40 for 2 dof). That is attributed to the PV.
+# The reconstructed 3-prong direction differs from the generated visible direction by about
+# 1 mrad per axis after removing the rounding of the stored generator angles; this is the
+# angular term used with the stored covariance.
+###############################################################################
+STORED_MANTISSA_BITS = 10
+COV_EIGEN_FLOOR = (1.0e-4)**2
+PV_SIGMA_WITH_SV_COV = (9.0e-4, 9.0e-4, 9.0e-4)
+SIGMA_ANGLE_WITH_SV_COV = 1.0e-3
+
+
+def sv_covariance_columns(leg):
+    return {(i, j): f"sv_cov{i}{j}_{leg}" for i in range(3) for j in range(i + 1)}
+
+
+def has_sv_covariance_columns(columns):
+    columns = set(columns)
+    return all(c in columns for leg in (1, 2) for c in sv_covariance_columns(leg).values())
+
+
+def rounding_variance(values, mantissa_bits=STORED_MANTISSA_BITS):
+    """Variance step^2/12 of values stored with the given number of mantissa bits."""
+    v = np.abs(np.asarray(values, dtype=np.float64))
+    exponent = np.floor(np.log2(np.where(v > 0, v, 1.0)))
+    step = np.where(v > 0, np.exp2(exponent - mantissa_bits), 0.0)
+    return step**2 / 12.0
+
+
+def stored_vertex_covariances(df, SV, hasSV, scale=1.0):
+    """Return (covPV (n, 3, 3), covSV (n, 2, 3, 3)) from the sv_cov* columns of df.
+
+    SV: (n, 2, 3) positions read from the same rows, hasSV: (n, 2) bool.
+    Legs without a refitted SV get the placeholder SV covariance (they do not enter the GJ term).
+    scale multiplies the standard deviations of the PV and of the stored SV covariance.
+    """
+    n = len(df)
+    covSV = np.empty((n, 2, 3, 3))
+    for k, leg in enumerate((1, 2)):
+        for (i, j), name in sv_covariance_columns(leg).items():
+            covSV[:, k, i, j] = covSV[:, k, j, i] = df[name].to_numpy(dtype=np.float64)
+    covSV *= scale**2
+    covSV += rounding_variance(SV)[..., np.newaxis] * np.eye(3)
+    w, V = np.linalg.eigh(np.where(np.isfinite(covSV), covSV, 0.0))
+    covSV = np.einsum("...ij,...j,...kj->...ik", V, np.maximum(w, COV_EIGEN_FLOOR), V)
+    _, placeholder_SV = placeholder_vertex_covariances(n)
+    covSV = np.where(np.asarray(hasSV, dtype=bool)[..., np.newaxis, np.newaxis], covSV, placeholder_SV)
+    covPV = np.broadcast_to(np.diag(np.square(PV_SIGMA_WITH_SV_COV)) * scale**2, (n, 3, 3)).copy()
+    return covPV, covSV
+
+
+def init_worker(window=False, gj=False, gj_options=None, mass=None):
     # One FastMTT object for each core
     global global_fMTT
     global_fMTT = FastMTT.FastMTT()
-    # Configure likelihood components per worker
-    global_fMTT.myLikelihood.enableLikelihoodComponents(window=window, GJ=gj)
+    # Configure likelihood components per worker (mass=None keeps the Likelihood default)
+    global_fMTT.myLikelihood.enableLikelihoodComponents(window=window, GJ=gj, mass=mass)
     for name, val in (gj_options or {}).items():
         if name not in GJ_OPTION_NAMES:
-            raise ValueError(f"Unknown GJ option '{name}', expected one of {GJ_OPTION_NAMES}")
-        setattr(global_fMTT.myLikelihood, name, val)
+            raise ValueError(f"Unknown option '{name}', expected one of {GJ_OPTION_NAMES}")
+        setattr(global_fMTT if name in FASTMTT_OPTION_NAMES else global_fMTT.myLikelihood, name, val)
 
 def process_batches_for_worker(args):
     worker_id, worker_batches = args
@@ -70,13 +134,14 @@ def process_single_batch(args):
     return batch_id, (global_fMTT.mass, global_fMTT.pt, global_fMTT.tau1pt, global_fMTT.tau2pt, global_fMTT.gj_used)
 
 def process_FastMTT(measuredTauLeptons, xMETs, yMETs, covMETs, batch_size=100, num_workers=4, window=False,
-                    vertex=None, gj=False, gj_options=None, return_gj_used=False):
+                    vertex=None, gj=False, gj_options=None, return_gj_used=False, mass=None):
     """Run FastMTT in parallel batches.
 
     vertex: optional dict with keys PV, SV, covPV, covSV, hasSV (arrays with N rows),
             passed to FastMTT.run for the Gottfried-Jackson component (enabled with gj=True).
     gj_options: optional dict of Likelihood attributes, see GJ_OPTION_NAMES.
     return_gj_used: also return an (N, 2) bool array of legs that used the GJ component.
+    mass: enable (True) or disable (False) the mass likelihood; None keeps the Likelihood default.
     """
     num_total = len(measuredTauLeptons)
     num_batches = int(np.ceil(num_total / batch_size))
@@ -92,7 +157,7 @@ def process_FastMTT(measuredTauLeptons, xMETs, yMETs, covMETs, batch_size=100, n
 
     print(
         f"FastMTT: n_events={num_total}, batch_size={batch_size}, n_batches={num_batches}, "
-        f"workers={num_workers}, window={window}, gj={gj}"
+        f"workers={num_workers}, window={window}, gj={gj}, mass={mass}"
     )
 
     # Build batch payloads (batch_id keeps original ordering)
@@ -115,7 +180,7 @@ def process_FastMTT(measuredTauLeptons, xMETs, yMETs, covMETs, batch_size=100, n
     # Multiprocessing: process per-batch so the parent can report progress.
     results_by_batch = [None] * num_batches
     processed = 0
-    with mp.Pool(processes=num_workers, initializer=init_worker, initargs=(window, gj, gj_options)) as pool:
+    with mp.Pool(processes=num_workers, initializer=init_worker, initargs=(window, gj, gj_options, mass)) as pool:
         for batch_id, out in pool.imap_unordered(process_single_batch, batch_args, chunksize=1):
             results_by_batch[batch_id] = out
             # out[0] is mass array for this batch

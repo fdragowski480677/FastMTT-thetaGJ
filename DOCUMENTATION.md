@@ -291,8 +291,11 @@ Extra inputs (positions in cm, covariances in cm²):
 From the command line:
 
 ```
-python examples/batch_processing.py file.parquet --channel tt --window --gj
+python examples/batch_processing.py file.parquet --channel tt --window --no-mass --gj
 ```
+
+`--no-mass` switches the mass likelihood off; with `--window` it is redundant, and the window is
+how the component is meant to be used.
 
 ### Method
 
@@ -310,8 +313,8 @@ The GJ angle θ is the opening angle between the tau and its visible decay produ
    σ²(θ_i) = (u_iᵀ (C_SV,i + C_PV) u_i)/L_i² + σ_angle², and the two legs are correlated through
    the shared PV: cov(θ_1, θ_2) = u_1ᵀ C_PV u_2 /(L_1 L_2). Only the error perpendicular to the
    flight direction enters, so the large SV uncertainty along the flight line does not matter.
-   σ_angle (`gj_sigma_angle`, default 1.7 mrad) covers the visible-direction resolution and
-   residual effects.
+   σ_angle (`gj_sigma_angle`) covers the visible-direction resolution: 1.0 mrad with per-event SV
+   covariances, 1.7 mrad (the `Likelihood` default) with the constant placeholder.
 4. **Likelihood.** `gj_model="gauss"` (default): the bivariate normal distribution of
    r = (θ_meas,1 − θ(x_1), θ_meas,2 − θ(x_2)) with the covariance above. Legs without SV are
    decoupled and contribute a constant. `gj_model="rice"`: each leg's 2D direction offset is taken
@@ -322,9 +325,26 @@ A leg enters the component only if it is hadronic, has an SV, and
 (θ_meas − θ_max)/σ < `gj_max_pull` (default 5). The cut removes SVs reconstructed behind the PV.
 Per-event constant factors are dropped because they do not move the maximum.
 
-### Vertex covariance placeholder
+### Vertex covariances
 
-The Run3_2022 ntuples contain PV and SV positions but no vertex covariances.
+**Per-event SV covariance.** When the input has columns `sv_cov<i><j>_<leg>` (i ≥ j, cm²), as the
+December 2026 ntuples do, `batch_processing.py` uses them (`--sv-cov auto`, the default;
+`--sv-cov file` requires them, `--sv-cov placeholder` ignores them).
+`FastMTT_IO.stored_vertex_covariances` builds the matrices:
+- `sv_x/y/z` and `sv_cov*` are stored with a 10-bit mantissa. For |z| between 2 and 4 cm the step of
+  `sv_z` is 19.5 µm, above 4 cm 39 µm. The rounding variance step²/12 of each SV coordinate is added.
+  Projected perpendicular to the flight direction it is small (median 2 µm against 13 µm from the
+  stored SV covariance) and dominates for about 1% of legs.
+- 5–8% of the stored matrices are not positive definite because of the rounding. Eigenvalues are
+  raised to at least (1 µm)².
+- No PV covariance is stored. With the per-event SV covariance, the SV rounding and the rounding of the
+  stored generator direction, the SV offset from the generated tau line still needs about 9 µm per
+  axis (χ² median 1.40 for 2 degrees of freedom). This is used as a constant PV resolution
+  (`PV_SIGMA_WITH_SV_COV`). The tails stay heavier than Gaussian: 8% of legs have χ² > 9.2.
+- The reconstructed 3-prong direction differs from the generated visible direction by about
+  1 mrad per axis once the rounding of the stored generator angles is removed, hence σ_angle = 1.0 mrad.
+
+**Constant placeholder.** The Run3_2022 ntuples contain PV and SV positions but no vertex covariances.
 `FastMTT_IO.placeholder_vertex_covariances` provides a constant model calibrated on these files:
 the SV displacement perpendicular to the generated tau direction, fitted versus flight length as
 σ²(L) = s_v² + (s_a L)², gives s_v ≈ 10 µm transverse and ≈ 17 µm along z with the
@@ -344,7 +364,21 @@ Refitted SVs exist only for 3-prong decays (decay modes 10, 11), about 30% of ha
 | `gj_model` / `--gj-model` | `gauss` | likelihood shape, `gauss` or `rice` |
 | `gj_sigma_angle` / `--gj-sigma-angle` | 1.7e-3 | constant angular resolution [rad] |
 | `gj_max_pull` / `--gj-max-pull` | 5 | quality cut on the measured angle |
-| `--gj-cov-scale` | 1 | scale on the placeholder vertex resolution |
+| `--gj-cov-scale` | 1 | scale on the vertex resolution (standard deviations) |
+| `--sv-cov` | `auto` | per-event SV covariance if present (`auto`), required (`file`), or `placeholder` |
+| `--no-mass` | off | disable the mass likelihood |
+| `enforce_kinematic_limit` / `--kinematic-limit` | off | with the window, also exclude x < (m_vis/m_τ)² |
+| `FastMTT.estimator` / `--estimator` | `max` | best x: largest likelihood (`max`) or likelihood-weighted mean of log x (`mean`) |
+
+Notes on the last three options, which are not specific to the GJ component:
+- With `window=True` and the mass likelihood on, `massLikelihood` is exactly 0 for m/1.15 < m_vis. For
+  m_vis above about 110 GeV every grid point in the window then has likelihood 0 and the first one is
+  returned, independent of MET (about 12% of tt events). The window makes the mass likelihood
+  redundant, so switch it off (`--no-mass`).
+- Without the window, grid points with x < (m_vis/m_τ)² are excluded; with the window they are not,
+  and 3–8% of 3-prong legs get an unphysical x. `--kinematic-limit` excludes them in window mode too.
+- `--estimator mean` replaces the grid point of largest likelihood by exp of the likelihood-weighted
+  mean of log x. It narrows the resolution but increases the bias near the edges of the x range.
 
 `batch_processing.py` also gained `--output`, `--plot-dir` and the `et` channel.
 

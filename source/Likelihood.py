@@ -118,6 +118,9 @@ class Likelihood:
 
         self.enable_window = False
         self.window = [123, 127]
+        #Without the window, x < (m_vis/m_tau)^2 is always excluded. With the window it is only excluded when
+        #this is True (off by default, as upstream); otherwise 3-8% of 3-prong legs get an unphysical x.
+        self.enforce_kinematic_limit = False
 
         #These are experimental and not used by main code
         self.enable_px = False
@@ -368,5 +371,7 @@ class Likelihood:
             value[mask] = 0.000001
         else:
             value[~self.Window(InvariantMass(testP4))] = 1.0
+            if self.enforce_kinematic_limit:
+                value[mask] = 1.0
 
         return value

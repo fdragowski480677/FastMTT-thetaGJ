@@ -10,7 +10,8 @@ fastmtt_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "so
 if fastmtt_path not in sys.path:
     sys.path.insert(0, fastmtt_path)
 
-from FastMTT_IO import process_FastMTT, placeholder_vertex_covariances
+from FastMTT_IO import (process_FastMTT, placeholder_vertex_covariances, stored_vertex_covariances,
+                        has_sv_covariance_columns, SIGMA_ANGLE_WITH_SV_COV)
 
 # decay_type of each leg per channel when not given in the input: 1 had, 2 electron, 3 muon
 CHANNEL_DECAY_TYPES = {"tt": (1, 1), "mt": (3, 1), "et": (2, 1)}
@@ -100,7 +101,8 @@ def plot_pt_resolution_hist(
     print(f"Saved plot: {out}")
 
 
-def _load_parquet_inputs(file_path, entry_stop=None, channel="tt", pv_prefix="PVBS", gj_cov_scale=1.0):
+def _load_parquet_inputs(file_path, entry_stop=None, channel="tt", pv_prefix="PVBS", gj_cov_scale=1.0,
+                         sv_cov="auto"):
     try:
         import pandas as pd
     except Exception as e:
@@ -119,16 +121,31 @@ def _load_parquet_inputs(file_path, entry_stop=None, channel="tt", pv_prefix="PV
     if entry_stop is not None:
         df = df.iloc[: int(entry_stop)]
 
-    parsed = _parquet_df_to_fastmtt_inputs(df, channel=channel, pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale)
+    parsed = _parquet_df_to_fastmtt_inputs(df, channel=channel, pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale,
+                                           sv_cov=sv_cov)
     parsed["_df"] = df
     return parsed
 
 
-def _vertex_inputs(df, pv_prefix="PVBS", gj_cov_scale=1.0):
+def vertex_covariance_source(columns, sv_cov="auto"):
+    """'file' if the per-event SV covariance columns are used, else 'placeholder'.
+
+    sv_cov: 'auto' (use the columns when present), 'file' (require them) or 'placeholder'.
+    """
+    present = has_sv_covariance_columns(columns)
+    if sv_cov == "file" and not present:
+        raise ValueError("--sv-cov file needs columns sv_cov<i><j>_1/2 in the input")
+    if sv_cov not in ("auto", "file", "placeholder"):
+        raise ValueError(f"Unknown sv_cov '{sv_cov}', expected auto, file or placeholder")
+    return "file" if present and sv_cov != "placeholder" else "placeholder"
+
+
+def _vertex_inputs(df, pv_prefix="PVBS", gj_cov_scale=1.0, sv_cov="auto"):
     """PV/SV inputs for the Gottfried-Jackson component, or None if the columns are missing.
 
-    The input files carry no vertex covariance yet, so the placeholder resolution model
-    from FastMTT_IO is used (gj_cov_scale multiplies its standard deviations).
+    With per-event SV covariance columns (sv_cov<i><j>_<leg>) and sv_cov 'auto' or 'file', they are
+    used together with a constant PV resolution (FastMTT_IO.stored_vertex_covariances). Otherwise
+    the constant placeholder model is used. gj_cov_scale multiplies the standard deviations.
     """
     cols = set(df.columns)
     pv_cols = [f"{pv_prefix}_{c}" for c in "xyz"]
@@ -142,11 +159,14 @@ def _vertex_inputs(df, pv_prefix="PVBS", gj_cov_scale=1.0):
         hasSV = np.stack([df["hasRefitSV_1"].to_numpy(dtype=bool), df["hasRefitSV_2"].to_numpy(dtype=bool)], axis=1)
     else:
         hasSV = np.any(SV != 0, axis=-1)
-    covPV, covSV = placeholder_vertex_covariances(len(df), scale=gj_cov_scale)
+    if vertex_covariance_source(cols, sv_cov) == "file":
+        covPV, covSV = stored_vertex_covariances(df, SV, hasSV, scale=gj_cov_scale)
+    else:
+        covPV, covSV = placeholder_vertex_covariances(len(df), scale=gj_cov_scale)
     return {"PV": PV, "SV": SV, "covPV": covPV, "covSV": covSV, "hasSV": hasSV}
 
 
-def _parquet_df_to_fastmtt_inputs(df, channel="tt", pv_prefix="PVBS", gj_cov_scale=1.0):
+def _parquet_df_to_fastmtt_inputs(df, channel="tt", pv_prefix="PVBS", gj_cov_scale=1.0, sv_cov="auto"):
     cols = set(df.columns)
 
     b_pt1 = _first_existing(cols, "pt_1")
@@ -253,7 +273,7 @@ def _parquet_df_to_fastmtt_inputs(df, channel="tt", pv_prefix="PVBS", gj_cov_sca
         "measuredMETy": mety,
         "covMET": covMET,
         "n": n,
-        "vertex": _vertex_inputs(df, pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale),
+        "vertex": _vertex_inputs(df, pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale, sv_cov=sv_cov),
     }
 
 
@@ -294,6 +314,8 @@ def run_fastmtt_parquet(
     gj_options=None,
     output=None,
     plot_dir="images/fastMTT",
+    sv_cov="auto",
+    mass=None,
 ):
     output_parquet = Path(output) if output else Path.cwd() / "merged.parquet"
     output_parquet.parent.mkdir(parents=True, exist_ok=True)
@@ -315,6 +337,7 @@ def run_fastmtt_parquet(
             gj=bool(gj),
             gj_options=gj_options,
             return_gj_used=True,
+            mass=mass,
         )
 
     def _add_outputs(df, pt0, tau1pt0, tau2pt0, gj_used):
@@ -329,7 +352,7 @@ def run_fastmtt_parquet(
     # If chunk_rows <= 0, keep the old behaviour (load whole file)
     if chunk_rows is None or int(chunk_rows) <= 0:
         parsed = _load_parquet_inputs(str(input_parquet), entry_stop=entry_stop, channel=channel,
-                                      pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale)
+                                      pv_prefix=pv_prefix, gj_cov_scale=gj_cov_scale, sv_cov=sv_cov)
 
         measuredTauLeptons = parsed["measuredTauLeptons"]
         metx = parsed["measuredMETx"]
@@ -417,7 +440,7 @@ def run_fastmtt_parquet(
                 df_chunk = df_chunk.iloc[:remaining]
 
         chunk_parsed = _parquet_df_to_fastmtt_inputs(df_chunk, channel=channel, pv_prefix=pv_prefix,
-                                                     gj_cov_scale=gj_cov_scale)
+                                                     gj_cov_scale=gj_cov_scale, sv_cov=sv_cov)
         measuredTauLeptons = chunk_parsed["measuredTauLeptons"]
         metx = chunk_parsed["measuredMETx"]
         mety = chunk_parsed["measuredMETy"]
@@ -519,9 +542,19 @@ def main():
     parser.add_argument("--pv", default="PVBS", choices=["PVBS", "PV"],
                         help="Primary vertex columns for the GJ component (default: beamspot-constrained PVBS)")
     parser.add_argument("--gj-cov-scale", type=float, default=1.0,
-                        help="Scale factor on the placeholder PV/SV resolution (standard deviations)")
+                        help="Scale factor on the PV/SV resolution (standard deviations)")
+    parser.add_argument("--sv-cov", default="auto", choices=["auto", "file", "placeholder"],
+                        help="SV covariance: per-event sv_cov* columns when present (auto), required (file), "
+                             "or the constant placeholder")
+    parser.add_argument("--no-mass", action="store_true",
+                        help="Disable the mass likelihood (recommended together with --window)")
+    parser.add_argument("--kinematic-limit", action="store_true",
+                        help="With --window, also exclude x < (m_vis/m_tau)^2 (always excluded without the window)")
+    parser.add_argument("--estimator", default="max", choices=["max", "mean"],
+                        help="Best x from the grid: largest likelihood (max) or likelihood-weighted mean of log x")
     parser.add_argument("--gj-sigma-angle", type=float, default=None,
-                        help="Constant angular resolution in rad added to the GJ angle (default: Likelihood.gj_sigma_angle)")
+                        help="Constant angular resolution in rad added to the GJ angle (default: 1.0e-3 with "
+                             "per-event SV covariance, else Likelihood.gj_sigma_angle)")
     parser.add_argument("--gj-max-pull", type=float, default=None,
                         help="Drop legs whose measured GJ angle exceeds the physical maximum by more than this many sigma")
     parser.add_argument("--gj-model", default=None, choices=["rice", "gauss"],
@@ -530,15 +563,26 @@ def main():
     parser.add_argument("--plot-dir", default="images/fastMTT", help="Directory for resolution plots")
     args = parser.parse_args()
 
+    file_path = Path(args.input)
     gj_options = {}
     if args.gj_sigma_angle is not None:
         gj_options["gj_sigma_angle"] = args.gj_sigma_angle
+    elif args.gj and file_path.suffix.lower() == ".parquet":
+        import pyarrow.parquet as pq
+        if vertex_covariance_source(pq.ParquetFile(file_path).schema_arrow.names, args.sv_cov) == "file":
+            gj_options["gj_sigma_angle"] = SIGMA_ANGLE_WITH_SV_COV
+    if args.gj:
+        source = "placeholder" if args.sv_cov == "placeholder" else "per-event SV covariance if present"
+        print(f"GJ vertex covariance: {source}; options {gj_options}")
     if args.gj_max_pull is not None:
         gj_options["gj_max_pull"] = args.gj_max_pull
     if args.gj_model is not None:
         gj_options["gj_model"] = args.gj_model
+    if args.kinematic_limit:
+        gj_options["enforce_kinematic_limit"] = True
+    if args.estimator != "max":
+        gj_options["estimator"] = args.estimator
 
-    file_path = Path(args.input)
     if file_path.suffix.lower() != ".parquet":
         raise ValueError(f"Only .parquet input is supported now, got: {file_path}")
 
@@ -556,6 +600,8 @@ def main():
         gj_options=gj_options or None,
         output=args.output,
         plot_dir=args.plot_dir,
+        sv_cov=args.sv_cov,
+        mass=False if args.no_mass else None,
     )
 
 

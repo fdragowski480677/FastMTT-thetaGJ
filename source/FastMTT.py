@@ -38,6 +38,10 @@ class FastMTT:
 
         self.PrintTime = False
 
+        #How the best (x1, x2) is chosen from the grid: "max" = largest likelihood (default),
+        #"mean" = likelihood-weighted mean of log x (posterior mean with a flat prior on the grid)
+        self.estimator = "max"
+
         #New component to calculate uncertainty
         #It produces long tails, but apart from that calculates uncertainties event by event quite ok ~ after some cuts results are aprox. Gaussian
         #A bit time consuming -- doubles the time of calculation -- so it is disabled by default
@@ -213,6 +217,15 @@ class FastMTT:
 
         self.BestX = self.pairs[minimum]
         self.BestLikelihood = self.lh[np.arange(self.lh.shape[0]), minimum]
+
+        if self.estimator == "mean":
+            #value() returns minus the likelihood; excluded points are positive and get zero weight
+            weight = np.maximum(-self.lh, 0.0)
+            total = weight.sum(axis=1)
+            mean_log_x = (weight @ np.log(self.pairs)) / np.where(total > 0, total, 1.0)[:, np.newaxis]
+            self.BestX = np.where((total > 0)[:, np.newaxis], np.exp(mean_log_x), self.BestX)
+        elif self.estimator != "max":
+            raise ValueError(f"Unknown estimator '{self.estimator}', expected 'max' or 'mean'")
 
         ### USER INTERFACE AND ADDITIONAL COMPONENTS ###
 
